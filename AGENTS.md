@@ -36,13 +36,31 @@ Tripod A is LF/LR/RM. Tripod B is LM/RF/RR. The front legs currently lead their 
 
 ## What each file is for
 
-- `hexapod_code (3).md` is the current Teensy/Arduino sketch even though it has a Markdown extension. Treat it as the primary control source until a verified `.ino` project replaces it.
-- `hexapod_context.md` is the project history and hardware summary. Update it when hardware or verified behavior changes.
-- `hexapod_test.md` contains isolated hardware diagnostic sketches.
-- `hexapod_simulation.py` is a kinematic/stability workbench.
-- `hexapod_pybullet.py` is a MuJoCo physics model; its historical filename is misleading.
-- `hexapod_matlab.md` is a legacy workbench with older parameters and trajectory logic. It is reference material, not the current source of truth.
-- `PROJECT_AUDIT.md` records the July 2026 audit, unresolved risks, and recommended test order.
+```
+AGENTS.md                                   this file
+firmware/
+  hexapod_gait_controller/*.ino             the robot's control program
+  diagnostics/                              one-purpose test sketches
+    raw_channel_test/                       drive any PCA9685 channel directly
+    bno085_imu_test/                        IMU orientation output
+    vl53l1x_tof_test/                       ToF addressing and range output
+    leg_channel_verify/                     one leg at a time: channel, centre, direction
+simulation/
+  hexapod_simulation.py                     kinematic and stability workbench (GUI)
+  hexapod_mujoco.py                         MuJoCo physics model
+docs/
+  hexapod_context.md                        goals, history, architecture, IK reasoning
+  PROJECT_AUDIT.md                          July 2026 audit: risks and test order
+```
+
+Each sketch lives in a folder of the same name because the Arduino IDE requires
+it. `hexapod_simulation.py` launches `hexapod_mujoco.py` by filename from its own
+directory, so those two must stay side by side.
+
+**This file is the single source of truth for physical numbers** — link lengths,
+I2C addresses, mount angles, rest geometry. Do not restate them in other
+documents; reference this file instead. A dimension written down twice is a
+dimension that will eventually disagree with itself.
 
 ## Important current limitations
 
@@ -50,6 +68,7 @@ Tripod A is LF/LR/RM. Tripod B is LM/RF/RR. The front legs currently lead their 
 - The saved firmware and both Python simulations do not currently use the same swing-foot path. In the stated coordinate system, firmware `Z_LIFT_SIGN = -1` drives the swing target downward, while the Python tools model an upward lift. Do not claim simulation/firmware parity until an unloaded single-leg test establishes the physical sign and all three implementations are synchronized.
 - The firmware has no recorded per-servo center, direction, or pulse-limit calibration. The project notes say left coxa direction is compensated, but every leg currently initializes `invertCoxa = false`; verify this on the robot.
 - The physics model omits the measured complete robot mass and distributed masses, and historically allowed more than the stated MG90S stall torque. It is useful for qualitative experiments, not proof that the real robot can carry its weight.
+- The `leg_channel_verify` diagnostic declares the PCA9685 addresses as right `0x41` / left `0x40`, the opposite of the main controller, `raw_channel_test`, and this file. It may therefore drive the opposite side from the leg name it prints. Resolve by I2C scan before using it.
 - There is no verified command-loss watchdog, low-battery cutoff, foot-contact sensing, or servo current/stall protection.
 
 ## Safe change rules

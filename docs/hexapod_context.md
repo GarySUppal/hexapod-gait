@@ -14,16 +14,8 @@ This document provides complete project context for an ongoing hexapod robot dev
 
 ## 2. Hardware Inventory
 
-| Component | Details |
-|---|---|
-| Microcontroller | Teensy 4.0 |
-| Servo controllers | Dual PCA9685 (I2C addresses `0x40` and `0x41`) |
-| Servos | 18× MG90S (3 DOF per leg × 6 legs) |
-| IMU | BNO085 (I2C) |
-| Range sensors | VL53L1X Time-of-Flight (I2C) — multiple units |
-| Battery | 3S LiPo |
-| Power regulation | Dual-UBEC architecture — one rail for logic, one for servos |
-| Servo voltage | 6.2V (via UBEC) for improved torque and speed |
+The component list, I2C addresses and power arrangement live in `AGENTS.md`.
+They are not repeated here.
 
 ### Upgrade History
 - Previous MCU: Arduino Mega → replaced by Teensy 4.0
@@ -31,31 +23,29 @@ This document provides complete project context for an ongoing hexapod robot dev
 
 ---
 
-## 3. Mechanical Dimensions
+## 3. Mechanical Geometry — why it is shaped this way
 
-| Segment | Length |
-|---|---|
-| Coxa | 60.0 mm |
-| Femur | 45.5 mm |
-| Tibia | 120.4 mm |
+Link lengths and the six mount angles are listed in `AGENTS.md`. What matters
+conceptually:
 
-### Leg Mounting Angles
-Legs are mounted at the following body angles (measured from forward axis):
+**Uniform 60° spacing.** The six legs are spaced at 360°/6, so at rest they
+form a regular hexagon. This gives a support polygon with the same stability
+margin in every direction of travel — the robot is no less stable walking
+sideways than forwards. The forward axis is 0° and no leg points directly
+forward or backward, so no single leg is uniquely loaded when pushing ahead.
 
-| Leg | Side | Body Mount Angle |
-|---|---|---|
-| LF (L1) | Left | −30° |
-| LM (L2) | Left | −90° |
-| LR (L3) | Left | −150° |
-| RF (R1) | Right | +30° |
-| RM (R2) | Right | +90° |
-| RR (R3) | Right | +150° |
+**Radial distance is measured from the coxa pivot, not the body centre.** This
+is the single easiest number to get wrong here, and it has caused a real error
+in this project before: the foot sits `REST_Y_MAG` from its own pivot, and the
+pivot itself sits out from the body centre. Confusing the two understates the
+support polygon and makes the robot look more stable on paper than it is.
 
-Legs are uniformly spaced at **60° increments** (360° / 6 legs), forming a regular hexagon when extended to REST_R. The forward axis is 0°; no leg points directly forward or backward.
-
-**Note:** Servo brackets orient legs radially at 90° neutral positions. Left-side coxas have an apparent reversed direction vs. right-side due to mechanical mounting asymmetry — this is a hardware artifact, not a software bug, and must be compensated in software.
-
----
+**Mirrored coxa brackets.** The servo brackets orient the legs radially about
+90° neutral positions, and the left-side coxas therefore turn the opposite way
+from the right-side ones for the same command. This is a consequence of
+mechanical mounting, not a software bug, and must be compensated in software.
+Treat the compensation as unverified until checked on the robot — the saved
+firmware currently sets `invertCoxa = false` on every leg.
 
 ## 4. Software Architecture
 
@@ -130,13 +120,14 @@ Gary has independently rederived and validated this geometry — it is understoo
 
 ---
 
-## 8. File / Code Location Note
+## 8. Where the Code Lives
 
-The current Teensy sketch is stored locally as `hexapod_code (3).md`. Despite the extension, it is raw Arduino/Teensy C++ and is the present primary control source. `hexapod_simulation.py` is the kinematic workbench, `hexapod_pybullet.py` is the MuJoCo physics model, and `hexapod_matlab.md` is legacy reference material.
+See the file map in `AGENTS.md`. In short: the Teensy program is under
+`firmware/`, one-purpose test sketches under `firmware/diagnostics/`, the two
+simulators under `simulation/`, and notes under `docs/`.
 
-See `PROJECT_AUDIT.md` for the July 2026 logic and engineering audit. In particular, firmware/simulation swing-path parity and physical servo directions remain unverified.
-
----
+`PROJECT_AUDIT.md` holds the July 2026 engineering audit. Firmware/simulation
+swing-path parity and the physical servo directions remain unverified.
 
 ## 9. Immediate Development Priorities (as of last session)
 

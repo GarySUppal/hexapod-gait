@@ -1,13 +1,16 @@
 """
 Hexapod Gait Workbench — Python GUI
-Ported from hexapod_matlab.md (hexapod_baseline_workbench.m)
+Ported from the original MATLAB workbench (hexapod_baseline_workbench.m),
+which this file replaces. The MATLAB source was removed from the project;
+it remains in git history if ever needed.
 
 Run:  python hexapod_simulation.py
 Deps: pip install numpy matplotlib scipy
       tkinter ships with Python — no install needed.
 
 Parameter note:
-  Firmware (hexapod_code.md) uses REST_Z=-75, STEP_LENGTH=65, GAIT_PERIOD=2.2s.
+  Firmware (firmware/hexapod_gait_controller/hexapod_gait_controller.ino) uses
+  REST_Z=-75, STEP_LENGTH=65, GAIT_PERIOD=2.2s.
   MATLAB baseline used REST_Z=-65, STEP_LENGTH=40 — those are kept as reference
   but GUI defaults load the firmware values.
 
@@ -19,7 +22,8 @@ Audit note (July 2026):
 Geometry note:
   Leg mount angles are ±30/90/150° — uniform 60° spacing, matches firmware
   and the current hardware notes.
-  Tibia is 120.68 mm (firmware); context doc says 120.4 mm — firmware used.
+  Tibia is 120.68 mm, matching the firmware. AGENTS.md is now the single
+  source for physical dimensions.
 """
 
 import tkinter as tk
@@ -1122,7 +1126,7 @@ class App(tk.Tk):
     def _launch_physics(self):
         """
         Write current GUI parameters to a temp JSON file and launch
-        hexapod_pybullet.py as a subprocess.  The physics sim window opens
+        hexapod_mujoco.py as a subprocess.  The physics sim window opens
         separately and runs independently — the GUI stays responsive.
         """
         import json, tempfile, subprocess
@@ -1138,9 +1142,9 @@ class App(tk.Tk):
         json.dump(params, tmp)
         tmp.close()
 
-        script = Path(__file__).parent / 'hexapod_pybullet.py'
+        script = Path(__file__).parent / 'hexapod_mujoco.py'
         if not script.exists():
-            self._log("hexapod_pybullet.py not found — expected in the same folder")
+            self._log("hexapod_mujoco.py not found — expected in the same folder")
             return
 
         subprocess.Popen(['python', str(script), tmp.name])

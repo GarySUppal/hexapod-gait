@@ -1,5 +1,11 @@
 # Hexapod project audit — July 18, 2026
 
+> Preserved as written. File paths below describe the layout as it was at the
+> time of the audit — the primary sketch has since been renamed from
+> `hexapod_code (3).md` to `firmware/hexapod_gait_controller/`, and the legacy
+> MATLAB workbench has been removed. See `AGENTS.md` for the current file map.
+> The engineering findings themselves are unchanged and still open.
+
 ## Bottom line
 
 The project has a thoughtful foundation: the leg geometry is explicit, the gait has a long 75% stance period, commands are bounded, servo motion is rate-limited, boot motion defaults to zero, IMU corrections are reduced during swing, and sensor diagnostics are intentionally bounded.

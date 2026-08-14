@@ -1,9 +1,8 @@
 """
 Hexapod Physics Simulation — MuJoCo backend
-(Named hexapod_pybullet.py to match the "Launch Physics Sim" button in the GUI.)
 
-Run standalone:  python hexapod_pybullet.py
-With GUI params: python hexapod_pybullet.py params.json
+Run standalone:  python hexapod_mujoco.py
+With GUI params: python hexapod_mujoco.py params.json
 Install:         pip install mujoco
 
 Why MuJoCo instead of PyBullet?
@@ -337,9 +336,9 @@ def main():
         try:
             with open(sys.argv[1]) as fh:
                 params = json.load(fh)
-            print(f"[hexapod_pybullet] Loaded params from {sys.argv[1]}")
+            print(f"[hexapod_mujoco] Loaded params from {sys.argv[1]}")
         except Exception as e:
-            print(f"[hexapod_pybullet] Could not load params ({e}), using defaults")
+            print(f"[hexapod_mujoco] Could not load params ({e}), using defaults")
 
     legs = make_legs()
 
@@ -348,7 +347,7 @@ def main():
     try:
         model = mujoco.MjModel.from_xml_string(xml)
     except Exception as e:
-        print(f"[hexapod_pybullet] MJCF load failed: {e}")
+        print(f"[hexapod_mujoco] MJCF load failed: {e}")
         print("--- XML ---")
         print(xml)
         sys.exit(1)
@@ -376,7 +375,7 @@ def main():
     # ── Allow servos to settle before gait starts ─────────────────────────────
     # Run 0.5 s of simulation (250 steps at dt=0.002 s) with joints locked
     # at rest pose.  This prevents the body from dropping suddenly.
-    print("[hexapod_pybullet] Settling rest pose (0.5 s)…")
+    print("[hexapod_mujoco] Settling rest pose (0.5 s)…")
     for _ in range(250):
         mujoco.mj_step(model, data)
 
@@ -384,7 +383,7 @@ def main():
     dt = model.opt.timestep          # 0.002 s
     sim_time = 0.0
 
-    print("[hexapod_pybullet] Starting gait — close the window to quit")
+    print("[hexapod_mujoco] Starting gait — close the window to quit")
     with mujoco.viewer.launch_passive(model, data) as viewer:
         viewer.cam.distance = 0.7
         viewer.cam.azimuth  = 135
@@ -406,7 +405,7 @@ def main():
             if elapsed < dt:
                 time.sleep(dt - elapsed)
 
-    print("[hexapod_pybullet] Window closed.")
+    print("[hexapod_mujoco] Window closed.")
 
 
 if __name__ == '__main__':
