@@ -38,6 +38,12 @@ const float TOF_IIR_ALPHA = 0.2;  // IIR smoothing factor
 unsigned long tofReadCount[4] = {0, 0, 0, 0};  // Count of successful reads
 bool tofFilterSeeded[4] = {false, false, false, false};
 
+// Freshness tracking. Without this, a sensor that stops responding keeps its
+// last value forever and a sensor that never initialised keeps its 2000 mm
+// startup value — either way a dead sensor reads as open road.
+unsigned long tofLastReadMs[4] = {0, 0, 0, 0};
+const unsigned long TOF_STALE_MS = 200;  // ~6 missed samples at the 33 ms rate
+
 // ToF behavior parameters
 const float D_STOP = 220.0;   // Full stop distance (mm)
 const float D_SLOW = 350.0;   // Start braking distance (mm)
@@ -50,6 +56,11 @@ const int PERSIST_FRAMES = 3;      // Frames single sensor must persist to trigg
 // Stop latch state
 bool stopLatched = false;
 int singleSensorCount = 0;  // Consecutive frames with only 1 sensor in stop zone
+
+// Consecutive frames with a trusted sensor inside the stop zone. Auto mode uses
+// this instead of the stop latch, so a one-frame glitch cannot trigger an avoid
+// but a real obstacle still does within a few frames.
+int obstacleFrames = 0;
 
 // Safe commands (after ToF modification)
 float cmdXsafe = 0.0;
@@ -123,7 +134,9 @@ unsigned long lastAvoidEndMs = 0;   // Tracks when last avoid finished (for min 
 int avoidDir = 1;                   // +1 = turn left, -1 = turn right
 int clearFrameCount = 0;
 float lastSide = 0.0;               // Store side for avoid direction
-float lastD2fwd = 999.0;            // Store d2_fwd for clear detection
+// Nearest trusted forward distance. This used to hold the SECOND-nearest, which
+// made a narrow object seen by a single sensor invisible to auto mode.
+float lastDmin = 999.0;
 
 // IMU Stability Governor constants
 const float T_OK = 5.0;         // Tilt below this = full speed (deg)
@@ -153,6 +166,23 @@ float cmdX = 0.0;   // Default: stopped (was 1.0 — caused robot to walk on res
 float cmdY = 0.0;
 float cmdW = 0.0;
 const float CMD_STEP = 0.2;  // Increment for serial control
+
+// Command-loss watchdog. A latched command must not outlive the link that set
+// it: a serial or Bluetooth disconnect would otherwise leave the robot walking
+// indefinitely. Any received byte refreshes the timer.
+unsigned long lastCmdMs = 0;
+const unsigned long CMD_TIMEOUT_MS = 2000;
+bool cmdTimedOut = false;
+
+// Body-height limits for the U/J keys. Leg reach is L_FEMUR + L_TIBIA =
+// 166.18 mm; at the nominal 80 mm stance radius the leg is dead straight at
+// 145.7 mm below the pivot, where knee torque peaks and control authority
+// vanishes. Stay inside ~90% of full reach.
+const float REST_Z_MIN = -125.0;
+const float REST_Z_MAX = -40.0;
+
+// Tibia trim limit for the +/- keys, kept well inside the 20-160 servo range.
+const float TRIM_TIBIA_LIMIT = 45.0;
 const float TURN_GAIN = 0.6; // Yaw contribution scale
 const float TURN_SIGN = 1.0; // Flip if turning direction is reversed
 const float CMD_X_SIGN = -1.0; // Flip X direction at command layer
@@ -280,6 +310,7 @@ void tofInit() {
     tofFilt[i] = 2000.0;
     tofReadCount[i] = 0;
     tofFilterSeeded[i] = false;
+    tofLastReadMs[i] = 0;
   }
   Serial.println("ToF init complete.");
 }
@@ -291,6 +322,7 @@ void tofUpdate() {
     if (tof[i].dataReady()) {
       uint16_t raw = tof[i].read(false);
       tofReadCount[i]++;  // Track successful reads
+      tofLastReadMs[i] = millis();  // Freshness stamp — see tofValid()
 
       // Seed the complete filter from the first real sample. Starting with five
       // artificial 2000 mm readings delays braking just after startup/reinit.
@@ -317,6 +349,20 @@ void tofUpdate() {
   }
 }
 
+// A sensor is trusted only if it initialised, has been seeded with a real
+// sample, and has reported recently. Anything else contributes no information
+// at all — it must never be able to claim the path ahead is clear.
+bool tofValid(int i) {
+  return tofOK[i] && tofFilterSeeded[i] &&
+         (millis() - tofLastReadMs[i] < TOF_STALE_MS);
+}
+
+int tofValidCount() {
+  int n = 0;
+  for (int i = 0; i < 4; i++) if (tofValid(i)) n++;
+  return n;
+}
+
 void tofModifyCommands() {
   // ToF sensor angles (degrees from forward +X axis)
   // T1=-19.07° (right inner), T2=-56.74° (right outer)
@@ -331,47 +377,51 @@ void tofModifyCommands() {
   static const float SIN_A3 =  0.3272f;  // sin(+19.07°)
   static const float SIN_A4 =  0.8369f;  // sin(+56.74°)
   
-  // Get filtered distances
-  float d1 = tofFilt[0];  // T1 right inner
-  float d2 = tofFilt[1];  // T2 right outer
-  float d3 = tofFilt[2];  // T3 left inner
-  float d4 = tofFilt[3];  // T4 left outer
-  
-  // Project to forward distance (compensate for sensor angles)
-  float d1_fwd = d1 * COS_A1;
-  float d2_fwd = d2 * COS_A2;
-  float d3_fwd = d3 * COS_A3;
-  float d4_fwd = d4 * COS_A4;
-  
-  // ==================== ROBUST BRAKING ====================
-  // Sort d_fwd values to find d(1) smallest, d(2) second-smallest
-  float dArr[4] = {d1_fwd, d2_fwd, d3_fwd, d4_fwd};
-  // Optimal 4-element sorting network (5 comparators, no nested loops)
-  #define SWAPF(a,b) if(dArr[b]<dArr[a]){float _t=dArr[a];dArr[a]=dArr[b];dArr[b]=_t;}
-  SWAPF(0,1); SWAPF(2,3); SWAPF(0,2); SWAPF(1,3); SWAPF(1,2);
-  #undef SWAPF
-  float d_min1 = dArr[0];  // Smallest
-  float d_min2 = dArr[1];  // Second smallest
-  
-  // Count sensors in stop zone
-  int N_stop = 0;
-  if (d1_fwd <= D_STOP) N_stop++;
-  if (d2_fwd <= D_STOP) N_stop++;
-  if (d3_fwd <= D_STOP) N_stop++;
-  if (d4_fwd <= D_STOP) N_stop++;
-  
-  // Outlier detection: if d(1) < 0.5*d(2), treat as potential outlier
-  bool d1_outlier = (d_min1 < 0.5 * d_min2);
-  
-  // Use d(2) for braking scalar (robust to single outlier)
-  float d_brake = d_min2;
-  // But if d(1) is not an outlier, use d(1)
-  if (!d1_outlier) {
-    d_brake = d_min1;
+  // Collect the forward projections, but only from sensors we trust. An
+  // untrusted sensor is dropped entirely rather than contributing its stale
+  // "2000 mm, all clear": being blind in one direction is survivable, being
+  // falsely confident is not.
+  const float COS_A[4] = {COS_A1, COS_A2, COS_A3, COS_A4};
+  const float SIN_A[4] = {SIN_A1, SIN_A2, SIN_A3, SIN_A4};
+
+  float dFwd[4];
+  bool  valid[4];
+  int nValid = 0;
+  for (int i = 0; i < 4; i++) {
+    valid[i] = tofValid(i);
+    dFwd[i] = valid[i] ? (tofFilt[i] * COS_A[i]) : 0.0;
+    if (valid[i]) nValid++;
   }
-  
-  // s = clamp((d_brake - D_STOP) / (D_SLOW - D_STOP), 0..1)
-  float s = constrain((d_brake - D_STOP) / (D_SLOW - D_STOP), 0.0, 1.0);
+
+  // ==================== BRAKE ON THE NEAREST OBSTACLE ====================
+  // This used to discard the closest reading as an "outlier" whenever it was
+  // under half the second-closest, then brake on the second-closest instead.
+  // That made a narrow object seen by a single sensor — a chair or table leg —
+  // invisible. Glitch rejection now lives entirely in the median-of-5 and the
+  // persistence counters, which filter in time rather than across sensors that
+  // are deliberately aimed in different directions.
+  float d_min1 = 1e6;
+  for (int i = 0; i < 4; i++) {
+    if (valid[i] && dFwd[i] < d_min1) d_min1 = dFwd[i];
+  }
+
+  // Count trusted sensors inside the stop zone
+  int N_stop = 0;
+  for (int i = 0; i < 4; i++) {
+    if (valid[i] && dFwd[i] <= D_STOP) N_stop++;
+  }
+
+  // With no trusted sensor the ToF system has no opinion: it neither brakes nor
+  // claims clearance. Manual walking stays possible with dead sensors and a
+  // human watching; auto mode refuses to run at all (see handleSerial and loop).
+  float s = 1.0;
+  if (nValid > 0) {
+    s = constrain((d_min1 - D_STOP) / (D_SLOW - D_STOP), 0.0, 1.0);
+  }
+
+  // Persistence counter for the auto state machine
+  if (nValid > 0 && d_min1 <= D_STOP) obstacleFrames++;
+  else obstacleFrames = 0;
   
   // ==================== STOP LATCH ====================
   // Latch if: (N_stop >= 2) OR (N_stop == 1 persists for PERSIST_FRAMES)
@@ -391,37 +441,35 @@ void tofModifyCommands() {
     }
   }
   
-  // Clear latch with robust rule:
-  // Clear if d(2) >= D_CLEAR OR N_clear >= 3
-  if (stopLatched) {
-    int N_clear = 0;
-    if (d1_fwd >= D_CLEAR) N_clear++;
-    if (d2_fwd >= D_CLEAR) N_clear++;
-    if (d3_fwd >= D_CLEAR) N_clear++;
-    if (d4_fwd >= D_CLEAR) N_clear++;
-    
-    if (d_min2 >= D_CLEAR || N_clear >= 3) {
-      stopLatched = false;
-      singleSensorCount = 0;
-    }
+  // Clear the latch only on positive evidence from trusted sensors: the nearest
+  // trusted reading must itself be clear. A sensor that has gone stale cannot
+  // vote to release a stop.
+  // d_min1 is the nearest trusted reading, so requiring it to exceed D_CLEAR
+  // already means every trusted sensor is clear. If all sensors have gone stale
+  // the latch deliberately holds: having lost sight of the obstacle that caused
+  // the stop is not evidence that it has gone away.
+  if (stopLatched && nValid > 0 && d_min1 >= D_CLEAR) {
+    stopLatched = false;
+    singleSensorCount = 0;
   }
   
   // ==================== COMPUTE SIDE (always, for logging) ====================
-  float w1 = constrain((D_SLOW - d1_fwd) / (D_SLOW - D_STOP), 0.0, 1.0);
-  float w2 = constrain((D_SLOW - d2_fwd) / (D_SLOW - D_STOP), 0.0, 1.0);
-  float w3 = constrain((D_SLOW - d3_fwd) / (D_SLOW - D_STOP), 0.0, 1.0);
-  float w4 = constrain((D_SLOW - d4_fwd) / (D_SLOW - D_STOP), 0.0, 1.0);
-  
-  // side = sum of wi * sin(ai)
+  // side = sum of wi * sin(ai), over trusted sensors only. An untrusted sensor
+  // sits at dFwd = 0, which would otherwise carry full weight and steer the
+  // robot away from an obstacle that was never measured.
+  float side = 0.0;
+  for (int i = 0; i < 4; i++) {
+    if (!valid[i]) continue;
+    float w = constrain((D_SLOW - dFwd[i]) / (D_SLOW - D_STOP), 0.0, 1.0);
+    side += w * SIN_A[i];
+  }
+
   // Positive side = obstacle on left, negative = obstacle on right
-  float side = w1 * SIN_A1 + w2 * SIN_A2 + w3 * SIN_A3 + w4 * SIN_A4;
-  
-  // Apply deadband to side
   if (fabs(side) < SIDE_DEADBAND) side = 0.0;
-  
+
   // Store for auto mode state machine
   lastSide = side;
-  lastD2fwd = d_min2;
+  lastDmin = (nValid > 0) ? d_min1 : 999.0;
   
   // ==================== APPLY COMMANDS ====================
   // Use governed commands (cmdX_g, cmdY_g, cmdW_g) which have already been scaled by governor
@@ -463,7 +511,8 @@ void tofModifyCommands() {
     // Auto state info
     const char* autoStr = (robotMode == MODE_AUTO) ? (autoState == AUTO_CRUISE ? "CRU" : "AVD") : "---";
     Serial.print("auto:"); Serial.print(autoStr);
-    Serial.print(" d2:"); Serial.print((int)d_min2);
+    Serial.print(" nOK:"); Serial.print(nValid);
+    Serial.print(" dmin:"); Serial.print((nValid > 0) ? (int)d_min1 : -1);
     Serial.print(" s:"); Serial.print(s, 2);
     Serial.print(" side:"); Serial.print(side, 2);
     Serial.print(" latch:"); Serial.print(stopLatched ? "Y" : "N");
@@ -772,7 +821,7 @@ void setup() {
   
   Serial.println("Commands: 0=Off 1=Stance 2=Walk 3=LevelTest 4=LegID 5=JointTest 6=Auto");
   Serial.println("          R=Reset D=Diag +/-=Tibia U/J=Height");
-  Serial.println("          w/s=Fwd/Back a/f=Strafe q/e=Turn x=Zero p=Print");
+  Serial.println("          w/s=Fwd/Back a/f=Strafe q/e=Turn x=Zero p=Print .=Heartbeat");
   Serial.println("          v=VxVy L=DebugCapture g=TofStatus G=TofTest T=TofReinit");
   
   // Initialize safe commands
@@ -782,6 +831,7 @@ void setup() {
   
   startTime = millis();
   lastTime = startTime;
+  lastCmdMs = startTime;
   dtSec = 0.01;
 }
 
@@ -836,7 +886,10 @@ void runAutoMode() {
     // Check if we should transition to AVOID
     // Require minimum cruise time after last avoid to prevent oscillation at walls
     bool cruiseTimeOk = (now - lastAvoidEndMs >= 300);
-    if (lastD2fwd <= D_STOP && cruiseTimeOk) {
+    // Trigger on the NEAREST obstacle, once it has persisted for a few frames.
+    // The persistence requirement replaces the old cross-sensor outlier test,
+    // which discarded exactly the narrow obstacles that matter here.
+    if (obstacleFrames >= PERSIST_FRAMES && cruiseTimeOk) {
       autoState = AUTO_AVOID;
       avoidStartMs = now;
       
@@ -861,7 +914,7 @@ void runAutoMode() {
     // Need: (1) minimum avoid time elapsed, AND (2) clear for N frames
     bool timeOk = (now - avoidStartMs >= AVOID_MS);
     
-    if (lastD2fwd >= D_CLEAR) {
+    if (lastDmin >= D_CLEAR) {
       clearFrameCount++;
     } else {
       clearFrameCount = 0;
@@ -877,14 +930,33 @@ void runAutoMode() {
   }
 }
 
+// Auto mode writes into the same cmdX/cmdY/cmdW the keyboard uses, so leaving
+// auto for walk used to inherit the cruise throttle and walk off with no
+// keypress. Zeroing on every mode change closes that path.
+void zeroCommands() {
+  cmdX = 0.0;
+  cmdY = 0.0;
+  cmdW = 0.0;
+}
+
 void handleSerial() {
   if (!Serial.available()) return;
   char cmd = Serial.read();
-  
+
+  // Any received byte proves the link is alive and refreshes the watchdog.
+  lastCmdMs = millis();
+  if (cmdTimedOut) {
+    cmdTimedOut = false;
+    Serial.println("link restored");
+  }
+
   switch (cmd) {
+    case '.':  // Heartbeat - does nothing except refresh the watchdog above
+      break;
     case '0':  // OFF - servos disabled
       robotMode = MODE_OFF;
       motionEnabled = false;
+      zeroCommands();
       // Disable all servos (set to neutral and stop updating)
       for (int i = 0; i < 6; i++) {
         if (legs[i].enabled) {
@@ -899,27 +971,46 @@ void handleSerial() {
     case '1':  // STANCE - hold position with IMU leveling
       robotMode = MODE_STANCE;
       motionEnabled = true;
+      zeroCommands();
       Serial.println("MODE: STANCE (hold position)");
       break;
     case '2':  // WALK - full gait
       robotMode = MODE_WALK;
       motionEnabled = true;
+      zeroCommands();
+      // Release any latched obstacle stop. Safe because commands are zeroed
+      // above, so the operator has to re-command motion deliberately; without
+      // this a latch taken just before the sensors died would wedge permanently.
+      stopLatched = false;
+      singleSensorCount = 0;
+      obstacleFrames = 0;
       startTime = millis();
-      Serial.println("MODE: WALK");
+      Serial.println("MODE: WALK (tap any key at least every 2 s while moving)");
       break;
     case '6':  // AUTO - autonomous navigation
+      // Autonomy runs with nobody in the loop, so it requires every distance
+      // sensor to be live. A stale or missing sensor is not "probably fine".
+      if (tofValidCount() < 4) {
+        Serial.print("AUTO REFUSED - only ");
+        Serial.print(tofValidCount());
+        Serial.println(" of 4 ToF sensors live. 'g' for status, 'T' to reinit.");
+        break;
+      }
       robotMode = MODE_AUTO;
       motionEnabled = true;
+      zeroCommands();
       autoState = AUTO_CRUISE;
       clearFrameCount = 0;
       stopLatched = false;
       singleSensorCount = 0;
+      obstacleFrames = 0;
       startTime = millis();
       Serial.println("MODE: AUTO (autonomous navigation)");
       break;
     case '3':
       // Leveling test mode - no gait, just IMU compensation
       motionEnabled = false;
+      zeroCommands();
       Serial.println("LEVEL TEST MODE - tilt robot to see compensation");
       Serial.print("IMU OK: "); Serial.println(imuOK ? "YES" : "NO");
       Serial.println("Press any key to exit");
@@ -1058,9 +1149,11 @@ void handleSerial() {
       }
       break;
     case '+':
-      // Increase tibia trim (feet outward)
+      // Increase tibia trim (feet outward), bounded so repeated presses cannot
+      // walk the joint into its mechanical stop.
       for (int i = 0; i < 6; i++) {
-        legs[i].trimTibia += 5.0;
+        legs[i].trimTibia = constrain(legs[i].trimTibia + 5.0,
+                                      -TRIM_TIBIA_LIMIT, TRIM_TIBIA_LIMIT);
         if (legs[i].enabled) {
           Adafruit_PWMServoDriver &pca = legs[i].isLeft ? pcaLeft : pcaRight;
           writeServo(pca, legs[i].ch[J_TIBIA], 90.0 + legs[i].trimTibia);
@@ -1069,9 +1162,10 @@ void handleSerial() {
       Serial.print("Tibia trim: "); Serial.println(legs[0].trimTibia);
       break;
     case '-':
-      // Decrease tibia trim (feet inward)
+      // Decrease tibia trim (feet inward), bounded as above.
       for (int i = 0; i < 6; i++) {
-        legs[i].trimTibia -= 5.0;
+        legs[i].trimTibia = constrain(legs[i].trimTibia - 5.0,
+                                      -TRIM_TIBIA_LIMIT, TRIM_TIBIA_LIMIT);
         if (legs[i].enabled) {
           Adafruit_PWMServoDriver &pca = legs[i].isLeft ? pcaLeft : pcaRight;
           writeServo(pca, legs[i].ch[J_TIBIA], 90.0 + legs[i].trimTibia);
@@ -1081,14 +1175,15 @@ void handleSerial() {
       break;
     case 'u':
     case 'U':
-      // Raise body (less negative REST_Z)
-      REST_Z += 5.0;
+      // Raise body (less negative REST_Z), bounded — see REST_Z_MIN/MAX.
+      REST_Z = constrain(REST_Z + 5.0, REST_Z_MIN, REST_Z_MAX);
       Serial.print("REST_Z: "); Serial.println(REST_Z);
       break;
     case 'j':
     case 'J':
-      // Lower body (more negative REST_Z)
-      REST_Z -= 5.0;
+      // Lower body (more negative REST_Z). Bounded well short of the height at
+      // which the leg goes dead straight and the knee loses all authority.
+      REST_Z = constrain(REST_Z - 5.0, REST_Z_MIN, REST_Z_MAX);
       Serial.print("REST_Z: "); Serial.println(REST_Z);
       break;
     
@@ -1214,6 +1309,7 @@ void handleSerial() {
       {
         robotMode = MODE_OFF;
         motionEnabled = false;
+        zeroCommands();
         Serial.println("\n=== LEG ID TEST ===");
         Serial.println("Each leg lifts for 1s. Verify physical leg matches name.\n");
         
@@ -1257,6 +1353,7 @@ void handleSerial() {
       {
         robotMode = MODE_OFF;
         motionEnabled = false;
+        zeroCommands();
         Serial.println("\n=== JOINT CHANNEL TEST ===");
         Serial.println("Select leg: 0=LF 1=LM 2=LR 3=RF 4=RM 5=RR");
         Serial.println("Waiting for input...");
@@ -1377,6 +1474,30 @@ void loop() {
   //    updateLeg()          [planar stride -> body->leg -> IMU dZ -> IK -> servos]
   // ===========================================================
   
+  // Command-loss watchdog. A latched command must not outlive the link that set
+  // it, so a disconnect cannot leave the robot walking. Auto mode generates its
+  // own commands and is exempt; it has the sensor-dropout check below instead.
+  if (robotMode == MODE_WALK &&
+      (cmdX != 0.0 || cmdY != 0.0 || cmdW != 0.0) &&
+      (now - lastCmdMs > CMD_TIMEOUT_MS)) {
+    zeroCommands();
+    if (!cmdTimedOut) {
+      cmdTimedOut = true;
+      Serial.println("!! COMMAND TIMEOUT - motion zeroed (tap '.' to keep walking)");
+    }
+  }
+
+  // Autonomy must not continue on sensors that have stopped reporting.
+  if (robotMode == MODE_AUTO && tofValidCount() < 4) {
+    Serial.print("!! AUTO ABORT - ToF sensors live: ");
+    Serial.print(tofValidCount());
+    Serial.println("/4. Dropping to STANCE.");
+    robotMode = MODE_STANCE;
+    zeroCommands();
+    autoState = AUTO_CRUISE;
+    obstacleFrames = 0;
+  }
+
   // Auto mode state machine (sets cmdX/cmdY/cmdW BEFORE governor/ToF)
   if (robotMode == MODE_AUTO) {
     runAutoMode();
