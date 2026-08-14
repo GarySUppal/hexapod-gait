@@ -64,12 +64,15 @@ dimension that will eventually disagree with itself.
 
 ## Important current limitations
 
-- The four ToF sensors and the end-to-end autonomous avoidance behavior are not verified on hardware.
+- The four ToF sensors and the end-to-end autonomous avoidance behavior are not verified on hardware. The firmware now treats a sensor as trusted only if it initialized, was seeded with a real sample, and reported within 200 ms; untrusted sensors are dropped from the braking and steering logic rather than reading as clear road, auto mode requires all four live to start, and it aborts to stance if any drops out. That is fail-safe logic, not evidence the sensors work.
 - The saved firmware and both Python simulations do not currently use the same swing-foot path. In the stated coordinate system, firmware `Z_LIFT_SIGN = -1` drives the swing target downward, while the Python tools model an upward lift. Do not claim simulation/firmware parity until an unloaded single-leg test establishes the physical sign and all three implementations are synchronized.
 - The firmware has no recorded per-servo center, direction, or pulse-limit calibration. The project notes say left coxa direction is compensated, but every leg currently initializes `invertCoxa = false`; verify this on the robot.
 - The physics model omits the measured complete robot mass and distributed masses, and historically allowed more than the stated MG90S stall torque. It is useful for qualitative experiments, not proof that the real robot can carry its weight.
 - The `leg_channel_verify` diagnostic declares the PCA9685 addresses as right `0x41` / left `0x40`, the opposite of the main controller, `raw_channel_test`, and this file. It may therefore drive the opposite side from the leg name it prints. Resolve by I2C scan before using it.
-- There is no verified command-loss watchdog, low-battery cutoff, foot-contact sensing, or servo current/stall protection.
+- There is no verified low-battery cutoff, foot-contact sensing, or servo current/stall protection. A 2 s command-loss watchdog now exists in firmware but has not been tested on hardware.
+- **The torque budget does not close.** At the nominal 140 mm stance the foot sits 80 mm out from the femur pivot, so on a tripod each supporting femur carries `m·g/3` at that arm: about 0.26 N·m at 1.0 kg against the MG90S's ~0.216 N·m stall. Standing on six legs halves it and is fine; walking is not. The robot has never been weighed, and every torque and stability figure in this project depends on that unmeasured mass. Weigh it before drawing any conclusion about whether the servos are adequate.
+- The firmware's stance profile is linear while both simulators use a cosine ease, so their foot-speed profiles differ by about 57 % at peak and only the simulators scrub their planted feet. Firmware foot velocity is also discontinuous at the stance/swing handover. Treat any simulated yaw drift or torque figure as an artifact until these agree.
+- The uniform +25° tibia trim is applied after the IK, so the real foot sits roughly 50 mm from where either simulator places it. No stability margin either tool reports describes the pose the robot actually adopts.
 
 ## Safe change rules
 
