@@ -1,29 +1,26 @@
 """
 Hexapod Gait Workbench — Python GUI
-Ported from the original MATLAB workbench (hexapod_baseline_workbench.m),
-which this file replaces. The MATLAB source was removed from the project;
-it remains in git history if ever needed.
+Ported from hexapod_matlab.md (hexapod_baseline_workbench.m)
 
 Run:  python hexapod_simulation.py
 Deps: pip install numpy matplotlib scipy
       tkinter ships with Python — no install needed.
 
 Parameter note:
-  Firmware (firmware/hexapod_gait_controller/hexapod_gait_controller.ino) uses
-  REST_Z=-75, STEP_LENGTH=65, GAIT_PERIOD=2.2s.
+  Firmware (hexapod_code.md) uses REST_Z=-75, STEP_LENGTH=65, GAIT_PERIOD=2.2s.
   MATLAB baseline used REST_Z=-65, STEP_LENGTH=40 — those are kept as reference
   but GUI defaults load the firmware values.
 
-Audit note (July 2026):
-  This workbench and the saved firmware do not yet use the same swing-foot
-  trajectory. Use the plots as design diagnostics, not firmware validation,
-  until the physical lift sign is checked and the trajectories are synchronized.
+Parity note (August 2026):
+  The full-amplitude foot path, front-leg lift multiplier, joint directions and
+  tibia trim now match the saved firmware. The workbench still omits command
+  ramps, sensor timing, compliance and load, so it remains a design diagnostic
+  rather than physical validation.
 
 Geometry note:
   Leg mount angles are ±30/90/150° — uniform 60° spacing, matches firmware
   and the current hardware notes.
-  Tibia is 120.68 mm, matching the firmware. AGENTS.md is now the single
-  source for physical dimensions.
+  Tibia is 120.68 mm (firmware); context doc says 120.4 mm — firmware used.
 """
 
 import tkinter as tk
@@ -39,17 +36,75 @@ from scipy.spatial import ConvexHull, QhullError
 # ──────────────────────────────────────────────────────────────────────────────
 # FIRMWARE REFERENCE VALUES  (used as GUI defaults and for export snippet)
 # ──────────────────────────────────────────────────────────────────────────────
+# ──────────────────────────────────────────────────────────────────────────────
+# GAIT CONFIGURATIONS  (mirror hexapod_gait_controller.ino — check_parity.py enforces it)
+#
+# Measured mass 1.34 kg, MG90S stall 0.216 N·m. The femur's moment arm is
+# (foot radius − L_COXA), so pulling the feet in is what buys torque margin.
+#
+#   gait    feet down          femur torque   % stall   peak femur rate
+#   wave    5, always          0.184 N·m        85%      178 °/s
+#   tripod  3, for 40% cycle   0.351 N·m       162%      385 °/s   (cap 220)
+#
+# Tripod cannot be held on this robot. Wave is the firmware default, so it is
+# the default here too — this workbench is supposed to describe the real robot.
+# ──────────────────────────────────────────────────────────────────────────────
+CALIB_R = 140.0        # servo-centre calibration radius, NOT the gait radius
+
+WAVE_STANCE_FRAC = 0.85    # NOT 5/6 — that leaves zero handover margin
+WAVE_STEP_HEIGHT = 20.0
+WAVE_REST_R      = 130.0
+WAVE_GAIT_PERIOD = 6.5
+
+TRIPOD_STANCE_FRAC = 0.75
+TRIPOD_STEP_HEIGHT = 30.0
+TRIPOD_REST_R      = 140.0
+TRIPOD_GAIT_PERIOD = 2.2
+
+GAIT = "wave"          # "wave" or "tripod" — must match firmware's gaitType
+
+if GAIT == "wave":
+    ACTIVE_REST_R, ACTIVE_STEP_HEIGHT = WAVE_REST_R, WAVE_STEP_HEIGHT
+    ACTIVE_STANCE_FRAC, ACTIVE_GAIT_PERIOD = WAVE_STANCE_FRAC, WAVE_GAIT_PERIOD
+else:
+    ACTIVE_REST_R, ACTIVE_STEP_HEIGHT = TRIPOD_REST_R, TRIPOD_STEP_HEIGHT
+    ACTIVE_STANCE_FRAC, ACTIVE_GAIT_PERIOD = TRIPOD_STANCE_FRAC, TRIPOD_GAIT_PERIOD
+
 FIRMWARE = dict(
     REST_Z=-75.0,
     STEP_LENGTH=65.0,
-    STEP_HEIGHT=30.0,
-    GAIT_PERIOD=2.2,      # seconds (firmware stores as 2200 ms)
-    STANCE_FRAC=0.75,
+    STEP_HEIGHT=ACTIVE_STEP_HEIGHT,
+    GAIT_PERIOD=ACTIVE_GAIT_PERIOD,   # seconds (firmware stores as ms)
+    STANCE_FRAC=ACTIVE_STANCE_FRAC,
 )
 BODY_RADIUS = 92.58     # mm from body centre to each coxa pivot
+FRONT_STEP_HEIGHT_MULT = 1.2
+DEFAULT_TIBIA_TRIM = 25.0
+INVERT_FEMUR = True
+INVERT_TIBIA = True
+
+# Direction the swing foot moves, relative to REST_Z.
+#   -1.0 -> swing foot is driven DOWN, into the ground
+#   +1.0 -> swing foot lifts UP, clear of the ground
+#
+# SETTLED 2026-08-08 on hardware. This was -1.0 here and in the firmware for
+# most of the project, and the robot still walked -- which looked impossible and
+# blocked progress for a long time. The explanation was not the sign at all: the
+# femur and tibia servos ran BACKWARDS relative to the IK, so a "downward"
+# target came out as a physical lift. Two errors cancelled, and this file was
+# the only one telling the truth about what the code said while being wrong
+# about what the robot did.
+#
+# The firmware now corrects the joint directions (invertFemur / invertTibia in
+# writeLeg()), so +1.0 means what it says everywhere. Change this only together
+# with hexapod_mujoco.py and the firmware; check_parity.py fails the build if
+# they disagree.
+Z_LIFT_SIGN = +1.0
 # REST_Z convention: Z=0 at the coxa pivot; negative Z is downward toward the ground.
 # REST_Z = -75 → foot rests 75mm below the coxa pivot ≈ body height above ground.
-# More negative = body lower (closer to ground).  Less negative = body higher.
+# More negative = foot reaches further below the pivot = body HIGHER off the
+# ground. Less negative = body LOWER. This comment previously said the reverse,
+# and so did the firmware's U/J keys until the robot proved otherwise.
 
 # ──────────────────────────────────────────────────────────────────────────────
 # MATH HELPERS
@@ -152,32 +207,46 @@ def foot_path_baseline(lp, P, REST_Z):
     strideS convention.  The caller scales it by step_len and the command vector
     to get actual foot displacement in the body frame.
 
-    Phase structure:
-      [0, swing_frac)  — swing: foot lifts and resets from rear to front.
-                         strideS goes −0.5 → +0.5 (cosine-eased).
-      [swing_frac, 1)  — stance: foot planted, body slides over it.
-                         strideS goes +0.5 → −0.5 (cosine-eased).
+    MUST STAY IDENTICAL to footTrajectory() in the firmware and to
+    foot_path_baseline() in hexapod_mujoco.py.  check_parity.py enforces the
+    shared constants; the shape of the curve below is on you to keep in step.
 
-    Both ends use cosine ease so endpoint velocities are zero — no jerk at
-    lift-off or touch-down.  The Z bell uses smooth5*smooth5 so vertical
-    velocity and acceleration are also zero at the endpoints.
+    Phase structure:
+      [0, swing_frac)  — swing: foot lifts and resets from rear to front,
+                         strideS −0.5 → +0.5.
+      [swing_frac, 1)  — stance: foot planted, body slides over it,
+                         strideS +0.5 → −0.5, LINEAR.
+
+    Stance is linear on purpose.  A planted foot is stuck to the floor, so if
+    the body cruises at constant speed the foot must track backward through the
+    body at that same constant speed: d(strideS)/d(phase) = −1/stance_frac.
+    (This file used to cosine-ease the stance, which implies the whole robot
+    surges and stalls once per step.)
+
+    Swing is a cubic that leaves and arrives at exactly that stance rate, so
+    the foot touches down already moving backward at ground speed instead of
+    landing stopped and scraping until it catches up.  Endpoint slope is
+    expressed in swing-local units so it stays correct if stance_frac changes:
+        m = −swing_frac / stance_frac          (= −1/3 at the default 0.75)
+    Cubic through f(0)=−0.5, f(1)=+0.5, f'(0)=f'(1)=m.
 
     Z convention: Z=0 at the coxa pivot, negative downward.
-    REST_Z < 0 (foot is below pivot).  Adding step_ht makes Z less negative
-    = foot moves upward = lifts off the ground.
+    REST_Z < 0 (foot is below pivot).  Z_LIFT_SIGN decides which way the swing
+    foot goes; settled on hardware 2026-08-08 as +1 (lift).
     """
     swing_frac = 1.0 - P['stance_frac']
 
     if lp < swing_frac:
-        w = lp / swing_frac                          # 0→1 through swing
-        u = 0.5 * (1.0 - np.cos(np.pi * w))         # cosine ease 0→1
-        strideS = -0.5 + u                           # −0.5 → +0.5 (reset foot forward)
-        bell = smooth5(w) * smooth5(1.0 - w) * 4.0  # peaks at 1 at midpoint
-        Z = REST_Z + P['step_ht'] * bell             # less negative = foot lifts upward
+        u = lp / swing_frac                          # 0→1 through swing
+        m = -swing_frac / P['stance_frac']           # endpoint slope, swing-local
+        a = 2.0 * m - 2.0                            # u^3 coefficient
+        b = 3.0 - 3.0 * m                            # u^2 coefficient (= -1.5*a)
+        strideS = ((a * u + b) * u + m) * u - 0.5
+        bell = smooth5(u) * smooth5(1.0 - u) * 4.0  # peaks at 1 at midpoint
+        Z = REST_Z + Z_LIFT_SIGN * P['step_ht'] * bell
     else:
-        w = (lp - swing_frac) / P['stance_frac']    # 0→1 through stance
-        u = 0.5 * (1.0 - np.cos(np.pi * w))
-        strideS = 0.5 - u                            # +0.5 → −0.5 (body slides forward)
+        u = (lp - swing_frac) / P['stance_frac']    # 0→1 through stance
+        strideS = 0.5 - u                            # +0.5 → −0.5, constant rate
         Z = REST_Z
 
     strideS *= P['amp']
@@ -206,17 +275,44 @@ def make_legs(REST_R, REST_Z, Lc, Lf, Lt):
     # The small ±0.05 offsets stagger the foot-strike timing slightly
     # to improve stability at transitions — the robot never has all three
     # stance feet touching down at the exact same instant.
-    defs = [
-        ("LF", -30.0,  -0.05),   # Tripod A
+    #
+    # Sign: swing begins at localPhase == 0, and localPhase = phase + offset,
+    # so a leg starts its swing at phase == -offset. A LARGER offset therefore
+    # means an EARLIER swing. The front legs lead, so LF sits 0.05 above its
+    # tripod-mates (0.0) and RF sits 0.05 above its own (0.5).
+    # This file previously had -0.05/0.45, which made the front legs swing LATE.
+    TRIPOD_PHASE = [
+        ("LF", -30.0,   0.05),   # Tripod A — leads (mates at 0.0)
         ("LM", -90.0,   0.5),    # Tripod B
         ("LR", -150.0,  0.0),    # Tripod A
-        ("RF",  30.0,   0.45),   # Tripod B
+        ("RF",  30.0,   0.55),   # Tripod B — leads (mates at 0.5)
         ("RM",  90.0,   0.0),    # Tripod A
         ("RR",  150.0,  0.5),    # Tripod B
     ]
+    # Wave: one leg swings at a time, lift order LR, RR, LM, RM, LF, RF.
+    # The k-th leg to lift gets offset (6−k)/6. Measured support margins, CoM at
+    # the body origin, feet at 130 mm: 112.6 mm all six down, 65.0 mm one foot up
+    # with no stride (the geometric ceiling), 52.9 mm for this order through a
+    # cycle, 58.0 mm for up-one-side-down-the-other. Alternating is kept for roll
+    # behaviour the static polygon cannot show, not for a margin advantage.
+    WAVE_PHASE = [
+        ("LF", -30.0,   0.333333),   # 5th to lift
+        ("LM", -90.0,   0.666667),   # 3rd
+        ("LR", -150.0,  0.0),        # 1st — leads
+        ("RF",  30.0,   0.166667),   # 6th
+        ("RM",  90.0,   0.5),        # 4th
+        ("RR",  150.0,  0.833333),   # 2nd
+    ]
+    defs = WAVE_PHASE if GAIT == "wave" else TRIPOD_PHASE
     legs = []
     for name, mount_deg, phase_off in defs:
-        a0, f0, t0 = ik_teensy(REST_R, 0.0, REST_Z, Lc, Lf, Lt)
+        # The Teensy computes servo-neutral angles once at boot at -75 mm.
+        # U/J changes the target height later without redefining joint zero.
+        # Recomputing neutral at every trial REST_Z made height sweeps hide the
+        # actual servo-angle change and could label an unsafe stance feasible.
+        a0, f0, t0 = ik_teensy(
+            REST_R, 0.0, FIRMWARE['REST_Z'], Lc, Lf, Lt
+        )
         cos_m = np.cos(np.radians(mount_deg))
         sin_m = np.sin(np.radians(mount_deg))
         legs.append({
@@ -232,6 +328,7 @@ def make_legs(REST_R, REST_Z, Lc, Lf, Lt):
             "rest_x": (BODY_RADIUS + REST_R) * cos_m,
             "rest_y": (BODY_RADIUS + REST_R) * sin_m,
             "a0": a0, "f0": f0, "t0": t0,
+            "step_height_mult": FRONT_STEP_HEIGHT_MULT if name in ("LF", "RF") else 1.0,
         })
     return legs
 
@@ -300,6 +397,12 @@ def simulate_cycle(phase, legs, P, REST_R, REST_Z, Lc, Lf, Lt):
 
             in_stance[k, i] = (lp >= swing_frac)
 
+            # Firmware gives both front feet modest extra swing clearance.
+            # Apply it after the common trajectory and amplitude scaling, just
+            # as updateLeg() does on the Teensy.
+            if not in_stance[k, i]:
+                Z = REST_Z + (Z - REST_Z) * leg["step_height_mult"]
+
             # ── Body-frame foot position (mirrors firmware updateLeg()) ──────
             # strideS ∈ [−0.5, +0.5].  Scaled by command vector and step length.
             # During stance: foot slides from +half to −half in the walk direction,
@@ -333,8 +436,10 @@ def simulate_cycle(phase, legs, P, REST_R, REST_Z, Lc, Lf, Lt):
 
             # Servo command = deviation from rest neutral (90° center in firmware)
             coxa  = 90.0 + (a - leg["a0"])
-            femur = 90.0 + (f - leg["f0"])
-            tibia = 90.0 + (t - leg["t0"])
+            f_dev = f - leg["f0"]
+            t_dev = t - leg["t0"]
+            femur = 90.0 + (-f_dev if INVERT_FEMUR else f_dev)
+            tibia = 90.0 + (-t_dev if INVERT_TIBIA else t_dev) + DEFAULT_TIBIA_TRIM
             servo[k, :, i] = [coxa, femur, tibia]
 
             if (servo[k, :, i] < P['servo_min']).any() or \
@@ -436,7 +541,15 @@ def compute_stability(phase, legs, sim, COM=(0.0, 0.0)):
         if len(stance_idx) < 3:
             margin[k] = -np.inf
             continue
-        feet_xy = sim['foot_body'][k, :2, stance_idx].T   # shape (n_stance, 2)
+        # NO .T here. numpy advanced indexing already returns (n_stance, 2):
+        # the integer k and the array stance_idx are separated by the :2 slice,
+        # so the indexed axis is moved to the FRONT. Transposing gave (2,
+        # n_stance) -- two points in n-dimensional space -- which made
+        # ConvexHull raise QhullError on every single phase step. The except
+        # branch then quietly set the margin to 0.0, so this function reported
+        # "0.0 mm margin" for every gait ever tested, and the speed sweep's
+        # `min_margin > 20` gate could never pass.
+        feet_xy = sim['foot_body'][k, :2, stance_idx]   # shape (n_stance, 2)
         try:
             hull = ConvexHull(feet_xy)
             hull_pts = feet_xy[hull.vertices]
@@ -619,14 +732,14 @@ class App(tk.Tk):
         self.v_Lc     = tk.DoubleVar(value=60.0)
         self.v_Lf     = tk.DoubleVar(value=45.5)
         self.v_Lt     = tk.DoubleVar(value=120.68)
-        self.v_REST_R = tk.DoubleVar(value=140.0)
+        self.v_REST_R = tk.DoubleVar(value=ACTIVE_REST_R)
         self.v_REST_Z = tk.DoubleVar(value=FIRMWARE['REST_Z'])
         self._spin(geo, "L_COXA",  self.v_Lc,     20,  120, 0.5)
         self._spin(geo, "L_FEMUR", self.v_Lf,     10,  100, 0.5)
         self._spin(geo, "L_TIBIA", self.v_Lt,     50,  200, 0.5)
         self._spin(geo, "REST_R",  self.v_REST_R, 80,  250, 1.0)
-        self._spin(geo, "REST_Z",  self.v_REST_Z, -95, -25, 1.0,
-                   fw_val=f"{FIRMWARE['REST_Z']} (body ht)")
+        self._spin(geo, "REST_Z",  self.v_REST_Z, -110, -55, 1.0,
+                   fw_val=f"{FIRMWARE['REST_Z']} (walk -77..-73)")
 
         # Gait
         gait = ttk.LabelFrame(f, text="Gait", padding=4)
@@ -988,6 +1101,17 @@ class App(tk.Tk):
             self._anim_after_id = None
 
         self._log("=== BASELINE RUN ===", clear=True)
+        if Z_LIFT_SIGN < 0:
+            # Kept as a guard, not as a description of a known bug: the swing
+            # direction was settled on hardware 2026-08-08 and +1 is correct.
+            # A negative value here now means someone reverted it without also
+            # reverting invertFemur/invertTibia in the firmware, which would
+            # drive the swing foot into the ground.
+            self._log("*** WARNING: Z_LIFT_SIGN = -1 -> the swing foot is driven")
+            self._log("*** DOWN into the ground, not lifted clear of it.")
+            self._log("*** Hardware settled this as +1 on 2026-08-08. If you")
+            self._log("*** changed it, change the firmware's joint directions")
+            self._log("*** (invertFemur/invertTibia) to match, or put it back.\n")
         Lc, Lf, Lt, REST_R, REST_Z = self._get_geo()
         P = self._get_params()
         T = self.v_period.get()

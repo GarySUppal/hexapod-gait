@@ -1,10 +1,12 @@
 # Hexapod project audit — July 18, 2026
 
-> Preserved as written. File paths below describe the layout as it was at the
-> time of the audit — the primary sketch has since been renamed from
-> `hexapod_code (3).md` to `firmware/hexapod_gait_controller/`, and the legacy
-> MATLAB workbench has been removed. See `AGENTS.md` for the current file map.
-> The engineering findings themselves are unchanged and still open.
+> **Status note added 2026-08-01.** This document is a dated snapshot and its
+> findings are deliberately left as written. Some have since been resolved on
+> hardware — notably finding 3: the ToF sensors now work, root cause identified
+> and fixed. Body-height direction, servo power-on behaviour, a command-loss
+> watchdog, and firmware/simulation trajectory parity were also addressed.
+> **`HARDWARE_LOG.md` is the current record of what has actually been verified
+> on the robot.** Where the two disagree, the log wins.
 
 ## Bottom line
 
@@ -80,7 +82,7 @@ The IMU governor is a useful secondary safeguard, but it is not a balance contro
 
 ## Project organization assessment
 
-The main weakness is not code volume; it is lack of a single testable source of truth. The primary sketch is stored as `hexapod_code (3).md`, the Python tools claim parity while differing from it, the MATLAB workbench contains older parameters, and the context file still says the primary source is missing.
+The main weakness is not code volume; it is lack of a single testable source of truth. The primary sketch is stored as `firmware/hexapod_gait_controller/hexapod_gait_controller.ino`, the Python tools claim parity while differing from it, the MATLAB workbench contains older parameters, and the context file still says the primary source is missing.
 
 Recommended cleanup after the hardware baseline is preserved:
 
