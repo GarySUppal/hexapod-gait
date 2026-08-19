@@ -12,6 +12,10 @@ venv/
 .DS_Store
 Thumbs.db
 
+# PlatformIO build output and generated sketch (see sync_firmware.py)
+.pio/
+src/
+
 # Local simulation output
 *.log
 *.mp4

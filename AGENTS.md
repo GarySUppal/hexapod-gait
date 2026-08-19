@@ -19,7 +19,7 @@ Explain work in plain English for a mechanical engineering student. Emphasize fo
 
 ## Leg geometry and names
 
-Body X is forward, body Y is left, and body Z is up. The saved gait code uses negative foot Z below the coxa pivot.
+Body X is forward, body Y is left, and body Z is up. The saved gait code uses negative foot Z below the coxa pivot. As of 2026-08-08 this is true of the hardware as well as the code; before that the femur and tibia ran backwards and the robot did the opposite of what the convention said.
 
 | Leg | Mount angle | Tripod |
 |---|---:|---|
@@ -36,43 +36,20 @@ Tripod A is LF/LR/RM. Tripod B is LM/RF/RR. The front legs currently lead their 
 
 ## What each file is for
 
-```
-AGENTS.md                                   this file
-firmware/
-  hexapod_gait_controller/*.ino             the robot's control program
-  diagnostics/                              one-purpose test sketches
-    raw_channel_test/                       drive any PCA9685 channel directly
-    bno085_imu_test/                        IMU orientation output
-    vl53l1x_tof_test/                       ToF addressing and range output
-    leg_channel_verify/                     one leg at a time: channel, centre, direction
-simulation/
-  hexapod_simulation.py                     kinematic and stability workbench (GUI)
-  hexapod_mujoco.py                         MuJoCo physics model
-docs/
-  hexapod_context.md                        goals, history, architecture, IK reasoning
-  PROJECT_AUDIT.md                          July 2026 audit: risks and test order
-```
-
-Each sketch lives in a folder of the same name because the Arduino IDE requires
-it. `hexapod_simulation.py` launches `hexapod_mujoco.py` by filename from its own
-directory, so those two must stay side by side.
-
-**This file is the single source of truth for physical numbers** — link lengths,
-I2C addresses, mount angles, rest geometry. Do not restate them in other
-documents; reference this file instead. A dimension written down twice is a
-dimension that will eventually disagree with itself.
+- `firmware/hexapod_gait_controller/hexapod_gait_controller.ino` is the current Teensy/Arduino sketch and the primary control source.
+- `docs/hexapod_context.md` is the project history and hardware summary. Update it when hardware or verified behavior changes.
+- `firmware/diagnostics/diagnostics.md` contains isolated hardware diagnostic sketches.
+- `simulation/hexapod_simulation.py` is a kinematic/stability workbench.
+- `simulation/hexapod_mujoco.py` is the MuJoCo physics model.
+- `docs/PROJECT_AUDIT.md` records the July 2026 audit, unresolved risks, and recommended test order.
 
 ## Important current limitations
 
-- The four ToF sensors and the end-to-end autonomous avoidance behavior are not verified on hardware. The firmware now treats a sensor as trusted only if it initialized, was seeded with a real sample, and reported within 200 ms; untrusted sensors are dropped from the braking and steering logic rather than reading as clear road, auto mode requires all four live to start, and it aborts to stance if any drops out. That is fail-safe logic, not evidence the sensors work.
-- The saved firmware and both Python simulations do not currently use the same swing-foot path. In the stated coordinate system, firmware `Z_LIFT_SIGN = -1` drives the swing target downward, while the Python tools model an upward lift. Do not claim simulation/firmware parity until an unloaded single-leg test establishes the physical sign and all three implementations are synchronized.
-- The firmware has no recorded per-servo center, direction, or pulse-limit calibration. The project notes say left coxa direction is compensated, but every leg currently initializes `invertCoxa = false`; verify this on the robot.
+- The four ToF sensors and the end-to-end autonomous avoidance behavior are not verified on hardware.
+- Swing-foot direction was settled on the robot 2026-08-08. The root cause was not the sign: the femur and tibia servos turn opposite to what the inverse kinematics intends, so a downward target produced a physical lift. Both joints are now corrected in `writeLeg()` (`invertFemur`, `invertTibia`) and `Z_LIFT_SIGN = +1` in the firmware and both Python tools. The corrected gait has **not** been walked yet; treat first walking as a new test, not a repeat.
+- The firmware has no recorded per-servo center or pulse-limit calibration. Femur and tibia *direction* is now recorded and applied, but uniformly across all six legs rather than per servo. The project notes say left coxa direction is compensated, but every leg still initializes `invertCoxa = false`; verify this on the robot.
 - The physics model omits the measured complete robot mass and distributed masses, and historically allowed more than the stated MG90S stall torque. It is useful for qualitative experiments, not proof that the real robot can carry its weight.
-- The `leg_channel_verify` diagnostic declares the PCA9685 addresses as right `0x41` / left `0x40`, the opposite of the main controller, `raw_channel_test`, and this file. It may therefore drive the opposite side from the leg name it prints. Resolve by I2C scan before using it.
-- There is no verified low-battery cutoff, foot-contact sensing, or servo current/stall protection. A 2 s command-loss watchdog now exists in firmware but has not been tested on hardware.
-- **The torque budget does not close.** At the nominal 140 mm stance the foot sits 80 mm out from the femur pivot, so on a tripod each supporting femur carries `m·g/3` at that arm: about 0.26 N·m at 1.0 kg against the MG90S's ~0.216 N·m stall. Standing on six legs halves it and is fine; walking is not. The robot has never been weighed, and every torque and stability figure in this project depends on that unmeasured mass. Weigh it before drawing any conclusion about whether the servos are adequate.
-- The firmware's stance profile is linear while both simulators use a cosine ease, so their foot-speed profiles differ by about 57 % at peak and only the simulators scrub their planted feet. Firmware foot velocity is also discontinuous at the stance/swing handover. Treat any simulated yaw drift or torque figure as an artifact until these agree.
-- The uniform +25° tibia trim is applied after the IK, so the real foot sits roughly 50 mm from where either simulator places it. No stability margin either tool reports describes the pose the robot actually adopts.
+- There is no verified command-loss watchdog, low-battery cutoff, foot-contact sensing, or servo current/stall protection.
 
 ## Safe change rules
 

@@ -14,8 +14,16 @@ This document provides complete project context for an ongoing hexapod robot dev
 
 ## 2. Hardware Inventory
 
-The component list, I2C addresses and power arrangement live in `AGENTS.md`.
-They are not repeated here.
+| Component | Details |
+|---|---|
+| Microcontroller | Teensy 4.0 |
+| Servo controllers | Dual PCA9685 (I2C addresses `0x40` and `0x41`) |
+| Servos | 18× MG90S (3 DOF per leg × 6 legs) |
+| IMU | BNO085 (I2C) |
+| Range sensors | VL53L1X Time-of-Flight (I2C) — multiple units |
+| Battery | 3S LiPo |
+| Power regulation | Dual-UBEC architecture — one rail for logic, one for servos |
+| Servo voltage | 6.2V (via UBEC) for improved torque and speed |
 
 ### Upgrade History
 - Previous MCU: Arduino Mega → replaced by Teensy 4.0
@@ -23,29 +31,67 @@ They are not repeated here.
 
 ---
 
-## 3. Mechanical Geometry — why it is shaped this way
+## 3. Mechanical Dimensions
 
-Link lengths and the six mount angles are listed in `AGENTS.md`. What matters
-conceptually:
+| Segment | Length |
+|---|---|
+| Coxa | 60.0 mm |
+| Femur | 45.5 mm |
+| Tibia | 120.68 mm |
 
-**Uniform 60° spacing.** The six legs are spaced at 360°/6, so at rest they
-form a regular hexagon. This gives a support polygon with the same stability
-margin in every direction of travel — the robot is no less stable walking
-sideways than forwards. The forward axis is 0° and no leg points directly
-forward or backward, so no single leg is uniquely loaded when pushing ahead.
+### Leg Mounting Angles
+Legs are mounted at the following body angles (measured from forward axis):
 
-**Radial distance is measured from the coxa pivot, not the body centre.** This
-is the single easiest number to get wrong here, and it has caused a real error
-in this project before: the foot sits `REST_Y_MAG` from its own pivot, and the
-pivot itself sits out from the body centre. Confusing the two understates the
-support polygon and makes the robot look more stable on paper than it is.
+| Leg | Side | Body Mount Angle |
+|---|---|---|
+| LF (L1) | Left | −30° |
+| LM (L2) | Left | −90° |
+| LR (L3) | Left | −150° |
+| RF (R1) | Right | +30° |
+| RM (R2) | Right | +90° |
+| RR (R3) | Right | +150° |
 
-**Mirrored coxa brackets.** The servo brackets orient the legs radially about
-90° neutral positions, and the left-side coxas therefore turn the opposite way
-from the right-side ones for the same command. This is a consequence of
-mechanical mounting, not a software bug, and must be compensated in software.
-Treat the compensation as unverified until checked on the robot — the saved
-firmware currently sets `invertCoxa = false` on every leg.
+Legs are uniformly spaced at **60° increments** (360° / 6 legs), forming a regular hexagon when extended to REST_R. The forward axis is 0°; no leg points directly forward or backward.
+
+**Note:** Servo brackets orient legs radially at 90° neutral positions. Left-side coxas have an apparent reversed direction vs. right-side due to mechanical mounting asymmetry — this is a hardware artifact, not a software bug, and needs compensation in software. **Not yet done**: the firmware's `invertCoxa` flag exists for exactly this but is `false` on every leg in the current code — treat left-coxa direction as unverified/uncompensated until confirmed on hardware.
+
+### Robot mass budget
+
+⚠️ **Inherited, not re-weighed on this robot.** These come from the portfolio
+project log (`~/Documents/portfolio/docs/projects/hexapod/`), where they are
+labelled "Measured" but carry **no date**. `simulation/hexapod_mujoco.py` now uses them
+instead of its old 0.25 kg placeholder. `HARDWARE_LOG.md` Step 5 stays open
+until they are put on a scale again.
+
+| Item | Mass | Notes |
+|---|---:|---|
+| Body + PCBs + Teensy + wiring, no servos | 426 g | Derived: 1020 − 6 × 99 |
+| Each leg (structure + femur servo + tibia servo) | 90 g | Coxa servo **not** included |
+| Each coxa servo | 9 g | MG90S, body-mounted at the pivot |
+| Full leg incl. coxa servo | ~99 g | |
+| All six legs | ~594 g | |
+| Body + legs, no battery | ~1020 g | |
+| 3S LiPo | 318 g | |
+| **Total all-up** | **~1338 g** | |
+
+Structural model used by the simulation: leg structure = 90 − 2 × 9 = 72 g of
+printed PLA+ over Lc + Lf + Lt = 226.2 mm, i.e. linear density
+**k ≈ 0.32 g/mm**. This is a smeared average, not a per-part measurement.
+
+**Two known weaknesses in these numbers:**
+
+1. The 90 g leg figure may **predate the lower-leg redesign** (20 g → 10.2 g per
+   lower leg, six legs, ~58.8 g saved). If so the legs are now lighter than
+   modelled — and lighter at the far end, where it matters most for swing
+   inertia and coxa torque.
+2. The uniform k contradicts that same redesign: k × Lt predicts a 38.6 g tibia
+   against a measured 10.2 g lower leg. The mass is really concentrated at the
+   joints (servos, brackets), not spread evenly along the links.
+
+Centre of mass is **not measured**. `compute_stability()` in
+`simulation/hexapod_simulation.py` still assumes it sits at the body origin.
+
+---
 
 ## 4. Software Architecture
 
@@ -105,9 +151,13 @@ Gary has independently rederived and validated this geometry — it is understoo
 
 | Issue | Status |
 |---|---|
-| VL53L1X ToF sensors not functioning correctly | Under investigation — root cause not yet confirmed |
-| Obstacle avoidance state machine untested end-to-end | Blocked by ToF sensor issue |
-| Left-side coxa directional compensation | Addressed in software; verify in any coxa-related changes |
+| VL53L1X ToF sensors not functioning correctly | **RESOLVED 2026-08-01.** All four sensors return real distances. Cause: the breakout boards pull XSHUT high, so all four were awake on the shared default address `0x29` from power-on, and the firmware only drove those pins low inside `tofInit()` — after the IMU handshake. The BNO085 negotiated with four sensors on the bus, leaving it in a state where every `init()` failed. Fixed by holding XSHUT low at the top of `setup()`. Evidence in `HARDWARE_LOG.md`. |
+| ToF sensors characterised against known distances | Not started — sensors work but no reading has been checked for accuracy |
+| Obstacle avoidance state machine untested end-to-end | Unblocked, but still untested. Auto mode has no sensor-staleness check: a dead sensor reads as open space |
+| Left-side coxa directional compensation | Not implemented — `invertCoxa=false` on every leg in the current firmware, despite this row's original claim otherwise |
+| Femur/tibia servo direction inverted vs. the IK | **FIXED 2026-08-08.** Both joints turned backwards relative to `computeIK()`, which made every statement about `Z` in this project backwards: `U`/`J` were reversed, and `Z_LIFT_SIGN = -1` produced a *lift* instead of the documented downward push. Two errors cancelled, so the robot walked while no document matched it. Fixed with `invertFemur`/`invertTibia` mirroring about the neutral pose (standing pose unchanged), paired with `Z_LIFT_SIGN = +1` in all three files. Confirmed one joint at a time on the robot. **Corrected gait not yet walked.** |
+| Coxa servos burning out while stationary, audible buzzing at rest | **Undiagnosed, 2026-08-08.** Physics rules out gravity: coxa static torque demand is ~0 because the axis is vertical. Suspects are a servo stalled against a mechanical limit (one shared calibration map for all 18, `invertCoxa` never applied) or hunting on a sagging servo rail. See `HARDWARE_LOG.md`. |
+| Femur/tibia servos are over budget for walking | **New 2026-08-08, simulation only.** With the ~1.34 kg mass model, a three-leg tripod stance needs 0.351 N·m at the femur and 0.221 N·m at the tibia against an MG90S stall of 0.216 N·m — 162% and 102%. Standing on six legs is already 81% / 51%. Depends on inherited masses; re-weigh before acting. |
 
 ---
 
@@ -120,14 +170,13 @@ Gary has independently rederived and validated this geometry — it is understoo
 
 ---
 
-## 8. Where the Code Lives
+## 8. File / Code Location Note
 
-See the file map in `AGENTS.md`. In short: the Teensy program is under
-`firmware/`, one-purpose test sketches under `firmware/diagnostics/`, the two
-simulators under `simulation/`, and notes under `docs/`.
+The current Teensy sketch is stored locally as `firmware/hexapod_gait_controller/hexapod_gait_controller.ino`. Despite the extension, it is raw Arduino/Teensy C++ and is the present primary control source. `simulation/hexapod_simulation.py` is the kinematic workbench, `simulation/hexapod_mujoco.py` is the MuJoCo physics model, and `hexapod_matlab.md` is legacy reference material.
 
-`PROJECT_AUDIT.md` holds the July 2026 engineering audit. Firmware/simulation
-swing-path parity and the physical servo directions remain unverified.
+See `PROJECT_AUDIT.md` for the July 2026 logic and engineering audit. In particular, firmware/simulation swing-path parity and physical servo directions remain unverified.
+
+---
 
 ## 9. Immediate Development Priorities (as of last session)
 
@@ -144,10 +193,10 @@ swing-path parity and the physical servo directions remain unverified.
 |---|---|
 | Inverse kinematics (3-DOF leg) | ✅ Mastered — independently rederivable |
 | Coordinate frame transforms | ✅ Understood |
-| Tripod gait mechanics | ✅ Implemented and operational |
-| PWM / servo control via PCA9685 | ✅ Operational |
-| IMU integration (BNO085) | ✅ Operational |
-| ToF sensor integration (VL53L1X) | 🔧 In progress |
-| Autonomous state machines | 🔧 Partially implemented |
+| Tripod gait mechanics | 🔧 Implemented in code — not yet verified walking on hardware |
+| PWM / servo control via PCA9685 | 🔧 Implemented in code — no per-servo calibration yet, see PROJECT_AUDIT.md |
+| IMU integration (BNO085) | 🔧 Implemented in code — zero/axis-sign/correction direction not yet verified on hardware |
+| ToF sensor integration (VL53L1X) | ✅ Working on hardware (2026-08-01) — but not yet checked for accuracy |
+| Autonomous state machines | 🔧 Partially implemented — needs a sensor-staleness fail-safe before use |
 | Sensor fusion | ⬜ Not yet started |
 | Path planning | ⬜ Not yet started |
